@@ -11,6 +11,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -68,6 +70,23 @@ object Avito {
         return sb.toString()
     }
 
+    /** Делает WebView похожим на обычный мобильный Chrome: без метки wv и без X-Requested-With. */
+    @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
+    fun configure(wv: WebView) {
+        val st = wv.settings
+        st.javaScriptEnabled = true
+        st.domStorageEnabled = true
+        st.userAgentString = st.userAgentString
+            .replace("; wv", "")
+            .replace(Regex(" Version/\\d+\\.\\d+"), "")
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(st, emptySet())
+            }
+        } catch (e: Exception) {
+        }
+    }
+
     // Достаём объявления прямо из страницы, как их видит браузер.
     private const val JS = """
 (function(){
@@ -116,10 +135,8 @@ object Avito {
     @SuppressLint("SetJavaScriptEnabled")
     private fun runInWebView(ctx: Context, url: String, main: Handler, done: (Result) -> Unit) {
         val wv = WebView(ctx)
+        configure(wv)
         val st = wv.settings
-        st.javaScriptEnabled = true
-        st.domStorageEnabled = true
-        st.userAgentString = UA
         st.blockNetworkImage = true
         st.cacheMode = WebSettings.LOAD_NO_CACHE
         CookieManager.getInstance().setAcceptCookie(true)

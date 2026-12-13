@@ -48,6 +48,13 @@ class MainActivity : Activity() {
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
 
+        // один раз чистим cookies от прошлых неудачных попыток
+        val sp = getSharedPreferences("avitocheker", MODE_PRIVATE)
+        if (!sp.getBoolean("cookies_v2", false)) {
+            android.webkit.CookieManager.getInstance().removeAllCookies(null)
+            sp.edit().putBoolean("cookies_v2", true).apply()
+        }
+
         val scroll = ScrollView(this)
         scroll.setBackgroundColor(Color.BLACK)
         root = LinearLayout(this)

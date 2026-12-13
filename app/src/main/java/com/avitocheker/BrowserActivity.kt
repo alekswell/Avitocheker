@@ -19,10 +19,7 @@ class BrowserActivity : Activity() {
         window.statusBarColor = Color.BLACK
         wv = WebView(this)
         setContentView(wv)
-        val st = wv.settings
-        st.javaScriptEnabled = true
-        st.domStorageEnabled = true
-        st.userAgentString = Avito.UA
+        Avito.configure(wv)
         CookieManager.getInstance().setAcceptCookie(true)
         wv.webViewClient = WebViewClient()
         wv.loadUrl(intent.getStringExtra("url") ?: "https://www.avito.ru/")
