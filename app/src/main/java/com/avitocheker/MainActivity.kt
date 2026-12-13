@@ -108,6 +108,19 @@ class MainActivity : Activity() {
             handler.postDelayed({ render() }, 2500)
         })
 
+        if (running) {
+            root.addView(button("Проверить сейчас", 10) {
+                WatchService.checkNow(this)
+                Toast.makeText(this, "Проверяю…", Toast.LENGTH_SHORT).show()
+            })
+        }
+        root.addView(button("Открыть Авито (пройти проверку)", 10) {
+            val all = Store.searches(this)
+            val first = all.firstOrNull { it.enabled } ?: all.firstOrNull()
+            val u = if (first != null) Avito.buildUrl(first) else "https://www.avito.ru/"
+            startActivity(Intent(this, BrowserActivity::class.java).putExtra("url", u))
+        })
+
         // --- поиски ---
         root.addView(text("Поиски", 20f, Color.WHITE, true, 28))
         if (searches.isEmpty()) {

@@ -1,8 +1,22 @@
 package com.avitocheker
 
-import java.net.HttpURLConnection
-import java.net.URL
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.net.URLEncoder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 object Avito {
 
@@ -10,11 +24,11 @@ object Avito {
 
     sealed class Result {
         class Ok(val ads: List<Ad>) : Result()
-        object Blocked : Result()
+        class Blocked(val reason: String) : Result()
         class Error(val message: String) : Result()
     }
 
-    private const val UA =
+    const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
@@ -26,7 +40,7 @@ object Avito {
         'ы' to "y", 'э' to "e", 'ю' to "yu", 'я' to "ya", 'ь' to "", 'ъ' to ""
     )
 
-    /** Превращает «Нижний Новгород» в «nizhniy_novgorod». Латиницу (slug с сайта) оставляет как есть. */
+    /** «Нижний Новгород» -> «nizhniy_novgorod». Латиницу (slug с сайта) оставляет как есть. */
     fun slug(place: String): String {
         val p = place.trim().lowercase()
         if (p.isEmpty()) return "rossiya"
@@ -54,92 +68,161 @@ object Avito {
         return sb.toString()
     }
 
-    fun fetch(s: Search): Result {
-        return try {
-            val conn = URL(buildUrl(s)).openConnection() as HttpURLConnection
-            conn.connectTimeout = 15000
-            conn.readTimeout = 20000
-            conn.instanceFollowRedirects = true
-            conn.setRequestProperty("User-Agent", UA)
-            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-            conn.setRequestProperty("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.5")
-            val code = conn.responseCode
-            val finalUrl = conn.url.toString().lowercase()
-            if (code == 403 || code == 429 || code == 401) {
-                conn.disconnect()
-                return Result.Blocked
-            }
-            if (finalUrl.contains("captcha") || finalUrl.contains("blocked")) {
-                conn.disconnect()
-                return Result.Blocked
-            }
-            if (code !in 200..299) {
-                conn.disconnect()
-                return Result.Error("HTTP $code")
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
-            val ads = parse(body)
-            if (ads.isEmpty()) {
-                val low = body.lowercase()
-                if (low.contains("доступ ограничен") || low.contains("captcha") || low.contains("firewall")) {
-                    return Result.Blocked
+    // Достаём объявления прямо из страницы, как их видит браузер.
+    private const val JS = """
+(function(){
+  var out=[];
+  var els=document.querySelectorAll('[data-marker="item"]');
+  for(var i=0;i<els.length;i++){
+    var el=els[i];
+    var a=el.querySelector('[data-marker="item-title"]')||el.querySelector('a[href*="_"]');
+    var p=el.querySelector('[itemprop="price"]');
+    var t=el.querySelector('[itemprop="name"]')||a;
+    var title='';
+    if(t){title=t.getAttribute('title')||t.textContent||'';}
+    out.push({
+      id:el.getAttribute('data-item-id')||'',
+      href:a?(a.getAttribute('href')||''):'',
+      title:title,
+      price:p?(p.getAttribute('content')||''):''
+    });
+  }
+  var body='';
+  try{body=document.body?document.body.innerText.slice(0,300):'';}catch(e){}
+  return JSON.stringify({items:out,title:document.title||'',body:body,ready:document.readyState==='complete'});
+})()
+"""
+
+    /** Блокирующий вызов: вызывать из фонового потока. */
+    fun fetch(ctx: Context, s: Search): Result {
+        val latch = CountDownLatch(1)
+        val holder = arrayOfNulls<Result>(1)
+        val main = Handler(Looper.getMainLooper())
+        main.post {
+            try {
+                runInWebView(ctx.applicationContext, buildUrl(s), main) { r ->
+                    holder[0] = r
+                    latch.countDown()
                 }
+            } catch (e: Exception) {
+                holder[0] = Result.Error(e.message ?: "ошибка браузера")
+                latch.countDown()
             }
-            Result.Ok(ads)
-        } catch (e: InterruptedException) {
-            throw e
-        } catch (e: Exception) {
-            Result.Error(e.message ?: "ошибка сети")
         }
+        val ok = latch.await(70, TimeUnit.SECONDS)
+        return holder[0] ?: Result.Error(if (ok) "нет ответа" else "таймаут")
     }
 
-    private val itemStart = Regex("<div[^>]*data-marker=\"item\"[^>]*>")
-    private val idRe = Regex("data-item-id=\"(\\d+)\"")
-    private val hrefA = Regex("data-marker=\"item-title\"[^>]*href=\"([^\"]+)\"")
-    private val hrefB = Regex("href=\"([^\"]+)\"[^>]*data-marker=\"item-title\"")
-    private val hrefC = Regex("href=\"(/[^\"?]*_\\d{6,})")
-    private val titleA = Regex("itemprop=\"name\"[^>]*>([^<]+)<")
-    private val titleB = Regex("data-marker=\"item-title\"[^>]*title=\"([^\"]+)\"")
-    private val priceA = Regex("itemprop=\"price\"[^>]*content=\"(\\d+)\"")
-    private val priceB = Regex("content=\"(\\d+)\"[^>]*itemprop=\"price\"")
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun runInWebView(ctx: Context, url: String, main: Handler, done: (Result) -> Unit) {
+        val wv = WebView(ctx)
+        val st = wv.settings
+        st.javaScriptEnabled = true
+        st.domStorageEnabled = true
+        st.userAgentString = UA
+        st.blockNetworkImage = true
+        st.cacheMode = WebSettings.LOAD_NO_CACHE
+        CookieManager.getInstance().setAcceptCookie(true)
+
+        var finished = false
+        var httpError = 0
+        val started = System.currentTimeMillis()
+
+        fun finish(r: Result) {
+            if (finished) return
+            finished = true
+            try {
+                CookieManager.getInstance().flush()
+                wv.stopLoading()
+                wv.destroy()
+            } catch (e: Exception) {
+            }
+            done(r)
+        }
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun onReceivedHttpError(
+                view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse
+            ) {
+                if (request.isForMainFrame) httpError = errorResponse.statusCode
+            }
+
+            override fun onReceivedError(
+                view: WebView, request: WebResourceRequest, error: WebResourceError
+            ) {
+                if (request.isForMainFrame) finish(Result.Error("сеть: ${error.description}"))
+            }
+        }
+
+        val poll = object : Runnable {
+            override fun run() {
+                if (finished) return
+                wv.evaluateJavascript(JS) { raw ->
+                    if (finished) return@evaluateJavascript
+                    val elapsed = System.currentTimeMillis() - started
+                    var res: Result? = null
+                    try {
+                        val str = JSONTokener(raw).nextValue() as? String
+                        if (str != null) {
+                            val o = JSONObject(str)
+                            val arr = o.getJSONArray("items")
+                            if (arr.length() > 0) {
+                                res = Result.Ok(parse(arr))
+                            } else {
+                                val title = o.optString("title")
+                                val body = o.optString("body")
+                                val text = (title + " " + body).lowercase()
+                                val blockedPage = httpError == 403 || httpError == 429 ||
+                                    text.contains("доступ ограничен") ||
+                                    text.contains("captcha") || text.contains("капч") ||
+                                    text.contains("проблема с ip") ||
+                                    text.contains("подозрительн") ||
+                                    text.contains("я не робот")
+                                if (blockedPage && elapsed > 6000) {
+                                    val why = if (httpError != 0) "HTTP $httpError" else title.take(40)
+                                    res = Result.Blocked(why.ifBlank { "проверка" })
+                                } else if (o.optBoolean("ready") && elapsed > 8000) {
+                                    res = Result.Ok(emptyList())
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                    }
+                    if (res != null) {
+                        finish(res)
+                    } else if (elapsed > 35000) {
+                        finish(
+                            if (httpError != 0) Result.Blocked("HTTP $httpError")
+                            else Result.Error("страница не загрузилась")
+                        )
+                    } else {
+                        main.postDelayed(this, 1500)
+                    }
+                }
+            }
+        }
+
+        wv.loadUrl(url)
+        main.postDelayed(poll, 3000)
+    }
+
     private val tailId = Regex("_(\\d{6,})")
 
-    fun parse(html: String): List<Ad> {
-        val starts = itemStart.findAll(html).map { it.range.first }.toList()
+    private fun parse(arr: JSONArray): List<Ad> {
         val out = ArrayList<Ad>()
         val used = HashSet<String>()
-        for ((i, st) in starts.withIndex()) {
-            val end = if (i + 1 < starts.size) starts[i + 1] else minOf(html.length, st + 20000)
-            val chunk = html.substring(st, end)
-
-            val href = hrefA.find(chunk)?.groupValues?.get(1)
-                ?: hrefB.find(chunk)?.groupValues?.get(1)
-                ?: hrefC.find(chunk)?.groupValues?.get(1)
-                ?: continue
-            val id = idRe.find(chunk)?.groupValues?.get(1)
-                ?: tailId.find(href)?.groupValues?.get(1)
-                ?: continue
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val href = o.optString("href")
+            if (href.isEmpty()) continue
+            var id = o.optString("id")
+            if (id.isEmpty()) id = tailId.find(href)?.groupValues?.get(1) ?: continue
             if (!used.add(id)) continue
-
-            val title = decode(
-                titleA.find(chunk)?.groupValues?.get(1)
-                    ?: titleB.find(chunk)?.groupValues?.get(1)
-                    ?: "Объявление $id"
-            )
-            val price = (priceA.find(chunk)?.groupValues?.get(1)
-                ?: priceB.find(chunk)?.groupValues?.get(1))?.toIntOrNull() ?: 0
             val url = if (href.startsWith("http")) href else "https://www.avito.ru$href"
-            out.add(Ad(id, title.trim(), price, url))
+            val title = o.optString("title").trim().ifEmpty { "Объявление $id" }
+            val price = o.optString("price").toIntOrNull() ?: 0
+            out.add(Ad(id, title, price, url))
         }
         return out
     }
-
-    private fun decode(s: String): String =
-        s.replace("&quot;", "\"")
-            .replace("&amp;", "&")
-            .replace("&#39;", "'")
-            .replace("&nbsp;", " ")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
 }

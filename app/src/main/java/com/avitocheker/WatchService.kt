@@ -16,6 +16,8 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 class WatchService : Service() {
@@ -30,13 +32,22 @@ class WatchService : Service() {
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
+        const val ACTION_NOW = "com.avitocheker.CHECK_NOW"
+
         fun stop(ctx: Context) {
             ctx.stopService(Intent(ctx, WatchService::class.java))
+        }
+
+        fun checkNow(ctx: Context) {
+            val i = Intent(ctx, WatchService::class.java).setAction(ACTION_NOW)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
     }
 
     @Volatile
     private var worker: Thread? = null
+
+    private val sem = Semaphore(0)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -49,6 +60,10 @@ class WatchService : Service() {
             startForeground(ONGOING_ID, n)
         }
         Store.setRunning(this, true)
+        if (intent?.action == ACTION_NOW) {
+            Store.setBlockStreak(this, 0)
+            sem.release()
+        }
         val w = worker
         if (w == null || !w.isAlive) {
             val t = Thread { loop() }
@@ -73,6 +88,7 @@ class WatchService : Service() {
             while (!Thread.currentThread().isInterrupted) {
                 var blocked = false
                 var failed = false
+                var reason = ""
                 var active = 0
                 val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "avitocheker:check")
                 wl.acquire(5 * 60 * 1000L)
@@ -81,10 +97,10 @@ class WatchService : Service() {
                     active = list.size
                     for ((i, s) in list.withIndex()) {
                         if (i > 0) Thread.sleep(3000L + Random.nextLong(5000L))
-                        when (val r = Avito.fetch(s)) {
+                        when (val r = Avito.fetch(applicationContext, s)) {
                             is Avito.Result.Ok -> handle(s, r.ads)
-                            is Avito.Result.Blocked -> blocked = true
-                            is Avito.Result.Error -> failed = true
+                            is Avito.Result.Blocked -> { blocked = true; reason = r.reason }
+                            is Avito.Result.Error -> { failed = true; reason = r.message }
                         }
                         if (blocked) break
                     }
@@ -122,15 +138,15 @@ class WatchService : Service() {
                 val mins = maxOf(1L, delaySec / 60)
                 val status = when {
                     active == 0 -> "Нет включённых поисков"
-                    blocked -> "Авито ограничил доступ. Следующая попытка через $mins мин"
-                    failed -> "Ошибка сети в $time. Следующая попытка через $mins мин"
+                    blocked -> "Авито ограничил доступ ($reason). Следующая попытка через $mins мин"
+                    failed -> "Ошибка в $time ($reason). Следующая попытка через $mins мин"
                     else -> "Проверено в $time. Следующая проверка через $mins мин"
                 }
                 Store.setStatus(this, status)
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 nm.notify(ONGOING_ID, ongoing(status))
 
-                Thread.sleep(delaySec * 1000L)
+                sem.tryAcquire(delaySec, TimeUnit.SECONDS)
             }
         } catch (e: InterruptedException) {
             // служба остановлена
